@@ -72,13 +72,22 @@ public class MainActivity extends Activity {
         slider("Thời gian mở bảng (ms)", "dur", 220, 650, 380);
         slider("Độ nảy", "bounce", 0, 50, 18);
         slider("Độ sóng giữa các nút", "wave", 0, 16, 3);
-        slider("Vùng vuốt thêm dưới thanh", "touch", 0, 40, 20);
+        slider("Vùng vuốt thêm dưới thanh", "touch", 0, 80, 20);
+        slider("Vùng kéo control center góc phải (dp, cần Shizuku)", "ccH", 0, 300, 160);
+        CheckBox lk = new CheckBox(this);
+        lk.setText("Dùng được trên màn hình khoá (thông báo vẫn ẩn)");
+        lk.setChecked(ui.getInt("lockScreen", 1) == 1);
+        lk.setOnCheckedChangeListener((v, on) -> put("lockScreen", on ? 1 : 0));
+        box.addView(lk);
         slider("Vùng control center bên phải (%)", "ccZone", 25, 75, 50);
         toggle("Rung phản hồi", "haptic");
         toggle("Icon thông báo trên thanh", "nicons");
         toggle("Vuốt ở màn hình chính mở bảng này", "home");
         button("Màn hình chính mở: " + (ui.getInt("homeMode", 0) == 0 ? "Thông báo" : "Control Center"),
                 () -> { put("homeMode", 1 - ui.getInt("homeMode", 0)); build(); });
+        title("Điểm phát Wi-Fi (mật khẩu từ 8 ký tự)");
+        field("Tên mạng", "apName", android.os.Build.MODEL);
+        field("Mật khẩu (để trống sẽ tự tạo)", "apPass", "");
         title("Nút trên trang chính (bỏ chọn để chuyển sang Mở rộng, ↑ để đưa lên)");
         List<String> list = new ArrayList<>(Arrays.asList(ui.getString("main", MAIN).split(",")));
         list.remove("");
@@ -101,10 +110,30 @@ public class MainActivity extends Activity {
             }
             box.addView(row);
         }
+        title("Chạy qua MacroDroid (bật cho nút không hoạt động)");
+        for (String id : TILES.split(",")) {
+            CheckBox c = new CheckBox(this);
+            c.setText(name(id) + " · vn.custom.sysui." + id.toUpperCase(java.util.Locale.ROOT));
+            c.setChecked(ui.getInt("md_" + id, id.equals("hotspot") ? 1 : 0) == 1);
+            c.setOnCheckedChangeListener((v, on) -> put("md_" + id, on ? 1 : 0));
+            box.addView(c);
+        }
     }
 
     private void save(List<String> l) { ui.edit().putString("main", String.join(",", l)).apply(); build(); }
     private void put(String k, int v) { ui.edit().putInt(k, v).apply(); }
+    private void field(String hint, String key, String def) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setSingleLine();
+        e.setText(ui.getString(key, def));
+        e.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) { ui.edit().putString(key, s.toString()).apply(); }
+            public void afterTextChanged(android.text.Editable s) {}
+        });
+        box.addView(e);
+    }
     private void title(String s) {
         TextView t = new TextView(this);
         t.setText(s);

@@ -66,6 +66,9 @@ public class BarService extends AccessibilityService {
     private ImageView mArt, mPlay;
     private TextView mTitle, mArtist;
     private Slider volume;
+    private boolean armed, held, closing, hot, rawCc, npCard;
+    private Runnable noteBind;
+    private int orient;
     private final Map<String, String> shellState = new HashMap<>();
     private static final String DIM = "reduce_bright_colors_activated", DIMLV = "reduce_bright_colors_level";
 
@@ -79,13 +82,23 @@ public class BarService extends AccessibilityService {
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a = i.getAction();
+            if ("vn.custom.sysui.HOTSPOT_STATE".equals(a)) {
+                String on = String.valueOf(i.getExtras() == null ? null : i.getExtras().get("on"));
+                hot = on.equals("1") || on.equalsIgnoreCase("true");
+                refresh();
+                return;
+            }
+            if ("android.net.wifi.WIFI_AP_STATE_CHANGED".equals(a)) { hot = i.getIntExtra("wifi_state", 11) == 13; refresh(); return; }
             if (Intent.ACTION_BATTERY_CHANGED.equals(a)) {
                 level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
                 charging = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
             }
             if ("android.media.VOLUME_CHANGED_ACTION".equals(a)) { syncVolume(); return; }
             if (Intent.ACTION_SCREEN_OFF.equals(a)) { closePanel(); hideBar(); }
-            else if (!getSystemService(KeyguardManager.class).isKeyguardLocked()) showBar();
+            else {
+                if (allowed()) showBar();
+                if (Intent.ACTION_SCREEN_ON.equals(a) && locked()) awaitUnlock(300);
+            }
             update();
         }
     };
@@ -95,16 +108,18 @@ public class BarService extends AccessibilityService {
         wm = getSystemService(WindowManager.class);
         IntentFilter f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
         for (String a : new String[]{Intent.ACTION_TIME_TICK, Intent.ACTION_TIMEZONE_CHANGED,
-                Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT, "android.media.VOLUME_CHANGED_ACTION"}) f.addAction(a);
-        registerReceiver(receiver, f);
-        prefsListener = (sp, k) -> { if (root != null) return; if ("block".equals(k) && Shell.ready()) Shell.block(pref("block", 0) == 1); startTouch(); hideBar(); if (!getSystemService(KeyguardManager.class).isKeyguardLocked()) showBar(); };
+                Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT, "android.media.VOLUME_CHANGED_ACTION", "android.net.wifi.WIFI_AP_STATE_CHANGED"}) f.addAction(a);
+        orient = getResources().getConfiguration().orientation;
+        registerReceiver(receiver, f, Context.RECEIVER_EXPORTED); // toàn broadcast hệ thống được bảo vệ
+        registerReceiver(receiver, new IntentFilter("vn.custom.sysui.HOTSPOT_STATE"), Context.RECEIVER_EXPORTED);
+        prefsListener = (sp, k) -> { if (root != null || (k != null && k.startsWith("ap"))) return; if ("block".equals(k) && Shell.ready()) Shell.block(pref("block", 0) == 1); startTouch(); hideBar(); if (allowed()) showBar(); };
         getSharedPreferences("ui", 0).registerOnSharedPreferenceChangeListener(prefsListener);
         getSystemService(CameraManager.class).registerTorchCallback(torchCb, null);
         getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(netCb, new Handler(getMainLooper()));
         getSystemService(AudioManager.class).registerAudioDeviceCallback(audioCb, new Handler(getMainLooper()));
         More.load(this);
         readState();
-        if (!getSystemService(KeyguardManager.class).isKeyguardLocked()) showBar();
+        if (allowed()) showBar();
     }
 
     int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -175,7 +190,7 @@ public class BarService extends AccessibilityService {
 
     private List<StatusBarNotification> notes() {
         List<StatusBarNotification> out = new ArrayList<>();
-        if (Notes.me == null) return out;
+        if (Notes.me == null || locked()) return out; // không lộ thông báo trên màn hình khoá
         try {
             for (StatusBarNotification n : Notes.me.getActiveNotifications())
                 if ((n.getNotification().flags & (Notification.FLAG_GROUP_SUMMARY | Notification.FLAG_ONGOING_EVENT)) == 0
@@ -205,6 +220,14 @@ public class BarService extends AccessibilityService {
 
     boolean landscape() { return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE; }
     Rect screen() { return wm.getMaximumWindowMetrics().getBounds(); }
+    private boolean allowed() { return !locked() || pref("lockScreen", 1) == 1; }
+
+    // Kiểm tra liên tục sau khi bật màn hình để hiện lại ngay lúc mở khoá
+    private void awaitUnlock(int tries) {
+        if (!locked()) { showBar(); update(); return; }
+        if (tries > 0 && getSystemService(android.os.PowerManager.class).isInteractive()) later(() -> awaitUnlock(tries - 1), 200);
+    }
+
     private boolean locked() { return getSystemService(KeyguardManager.class).isKeyguardLocked(); }
 
     // Vuốt chỉ kích hoạt animation, không bám ngón tay, nên vuốt nhanh hay chậm đều mượt
@@ -220,40 +243,57 @@ public class BarService extends AccessibilityService {
         if (a == MotionEvent.ACTION_DOWN) {
             downX = e.getRawX();
             downY = e.getRawY();
-            fired = paging = false;
+            fired = paging = lifting = false;
+            armed = !fromBar;
             if (fromBar) mode = downX < w * (100 - pref("ccZone", 50)) / 100f ? 0 : 1;
-        } else if (a == MotionEvent.ACTION_MOVE && !fired) {
-            if (fromBar) {
-                if (dy > dp(18) && dy > Math.abs(dx)) {
-                    fired = true;
-                    haptic(HapticFeedbackConstants.CONTEXT_CLICK);
-                    openPanel();
-                    animateTo(1);
-                }
-            } else if (!paging && -dy > dp(40) && -dy > Math.abs(dx)) {
+        } else if (a == MotionEvent.ACTION_MOVE && fromBar) {
+            // bảng đi theo ngón tay nên kéo mạnh hay nhẹ đều nhận
+            if (!fired && dy > dp(8) && dy > Math.abs(dx) * .8f) {
                 fired = true;
-                animateTo(0);
-            } else if (!paging && mode < 3 && Math.abs(dx) > dp(10) && Math.abs(dx) > Math.abs(dy)) {
+                haptic(HapticFeedbackConstants.CONTEXT_CLICK);
+                openPanel();
+                closing = false;
+            }
+            if (fired && root != null) { stop(); setP(Math.max(0, Math.min(1, dy / travel()))); }
+        } else if (a == MotionEvent.ACTION_MOVE && !fired) {
+            if (!paging && !lifting && -dy > dp(8) && -dy > Math.abs(dx)) {
+                lifting = true;
+                lift0 = dy;
+                stop();
+            } else if (!paging && !lifting && mode < 3 && Math.abs(dx) > dp(10) && Math.abs(dx) > Math.abs(dy)) {
                 paging = true;
                 if (pa != null) pa.cancel();
                 startPos = pos;
             }
+            if (lifting && root != null) setP(Math.max(0, Math.min(1, 1 + (dy - lift0) / travel())));
             if (paging && root != null && mode < 3) setPos((ViewGroup) content, Math.max(-.1f, Math.min(2.1f, startPos - dx / w)));
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             vt.computeCurrentVelocity(1000);
+            if (fromBar) {
+                float vy = vt.getYVelocity();
+                if (!fired && a == MotionEvent.ACTION_UP && dy > dp(8) && dy > Math.abs(dx) * .8f) { openPanel(); animateTo(1); }
+                else if (fired) animateTo(a == MotionEvent.ACTION_UP && (vy < -dp(250) || (vy < dp(200) && dy < dp(36))) ? 0 : 1);
+            }
             if (!fromBar && !fired && root != null) {
-                if (paging) {
+                if (lifting) {
+                    float vy = vt.getYVelocity();
+                    animateTo(a == MotionEvent.ACTION_UP && (vy < -dp(250) || (vy < dp(250) && p < .7f)) ? 0 : 1);
+                } else if (paging) {
                     int to = Math.round(pos - vt.getXVelocity() / w * .2f);
                     settle(Math.max(Math.max(0, mode - 1), Math.min(Math.min(2, mode + 1), to)));
                 } else if (mode == 3 && Math.abs(dx) > dp(60)) swap(1);
-                else if (a == MotionEvent.ACTION_UP && Math.abs(dx) < dp(10) && Math.abs(dy) < dp(10)) animateTo(0);
+                else if (a == MotionEvent.ACTION_UP && armed && Math.abs(dx) < dp(10) && Math.abs(dy) < dp(10)) animateTo(0);
             }
             vt.recycle();
             vt = null;
-            paging = false;
+            paging = armed = lifting = false;
         }
         return true;
     }
+
+    private boolean lifting;
+    private float lift0;
+    private float travel() { return screen().height() * .4f; } // bằng quãng bảng trượt, nên bám đúng 1:1
 
     private void setPos(ViewGroup g, float v) {
         pos = v;
@@ -282,7 +322,7 @@ public class BarService extends AccessibilityService {
 
     // Đọc cảm ứng thô qua Shizuku: biết đúng vị trí ngón tay, không cần bảng gốc
     private void startTouch() {
-        if (reading || pref("home", 1) == 0 || !Shell.ready()) return;
+        if (reading || (pref("home", 1) == 0 && pref("ccH", 160) == 0) || !Shell.ready()) return;
         reading = true;
         if (pref("block", 0) == 1) Shell.block(true);
         Handler ui = new Handler(getMainLooper());
@@ -334,22 +374,43 @@ public class BarService extends AccessibilityService {
         else if (rot == Surface.ROTATION_270) { x = nh - ty; y = tx; }
         else if (rot == Surface.ROTATION_180) { x = nw - tx; y = nh - ty; }
         if (action == MotionEvent.ACTION_DOWN) {
-            rawOn = false;
-            if (root == null && bar != null && y > dp(60)) {
+            rawOn = rawCc = false;
+            // góc trên phải: chỉ quan sát cảm ứng nên không chặn nút của app bên dưới
+            if (root == null && bar != null && bar.getAlpha() > 0 && y > bar.getHeight() && y < dp(pref("ccH", 160))
+                    && x > screen().width() * (100 - pref("ccZone", 50)) / 100f) rawOn = rawCc = true;
+            else if (root == null && bar != null && pref("home", 1) == 1 && y > dp(60)) {
+                clearCache(); // lấy cây giao diện mới nhất
                 AccessibilityNodeInfo n = getRootInActiveWindow();
                 android.content.pm.ResolveInfo home = getPackageManager().resolveActivity(
                         new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0);
-                rawOn = n != null && home != null && home.activityInfo.packageName.equals(String.valueOf(n.getPackageName()));
+                rawOn = n != null && home != null && home.activityInfo.packageName.equals(String.valueOf(n.getPackageName())) && !appList(n, 0);
             }
             rawX = x;
             rawY = y;
         }
         if (!rawOn) return;
-        if (action == MotionEvent.ACTION_MOVE && !fired && (y - rawY < dp(24) || Math.abs(x - rawX) > (y - rawY) * .6f)) return;
+        boolean ok = y - rawY >= dp(rawCc ? 10 : 24) && Math.abs(x - rawX) <= (y - rawY) * (rawCc ? 1.2f : .6f);
+        if (action == MotionEvent.ACTION_MOVE && !fired && !ok) return;
+        if (action == MotionEvent.ACTION_UP && !fired && !ok) action = MotionEvent.ACTION_CANCEL;
         MotionEvent e = MotionEvent.obtain(SystemClock.uptimeMillis(), SystemClock.uptimeMillis(), action, x, y, 0);
         drag(e, true);
-        if (action == MotionEvent.ACTION_DOWN) mode = pref("homeMode", 0);
+        if (action == MotionEvent.ACTION_DOWN) mode = rawCc ? 1 : pref("homeMode", 0);
         e.recycle();
+    }
+
+    // Đang mở ngăn kéo: màn hình chính có một danh sách ứng dụng cuộn dọc cỡ lớn đang hiện
+    private boolean appList(AccessibilityNodeInfo n, int depth) {
+        if (n == null || depth > 14 || !n.isVisibleToUser()) return false;
+        String c = String.valueOf(n.getClassName());
+        if (c.endsWith("RecyclerView") || c.endsWith("GridView") || c.endsWith("ListView")) {
+            android.graphics.Rect r = new android.graphics.Rect();
+            n.getBoundsInScreen(r);
+            AccessibilityNodeInfo.CollectionInfo ci = n.getCollectionInfo();
+            if (r.height() > screen().height() * .4f && r.width() > screen().width() * .6f && r.top < screen().height() / 2
+                    && (ci == null || ci.getRowCount() != 1)) return true;
+        }
+        for (int i = 0; i < n.getChildCount(); i++) if (appList(n.getChild(i), depth + 1)) return true;
+        return false;
     }
 
     private void openPanel() {
@@ -357,7 +418,14 @@ public class BarService extends AccessibilityService {
         if (root != null) { refresh(); return; }
         p = 0;
         try {
-            FrameLayout r = new FrameLayout(this);
+            held = false;
+            FrameLayout r = new FrameLayout(this) {
+                @Override public boolean dispatchTouchEvent(MotionEvent e) {
+                    int a = e.getActionMasked();
+                    held = a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL;
+                    return super.dispatchTouchEvent(e);
+                }
+            };
             r.setOnTouchListener((v, e) -> drag(e, false));
             View c = build();
             r.addView(c);
@@ -395,20 +463,22 @@ public class BarService extends AccessibilityService {
         content.setAlpha(Math.min(1, c * 1.6f));
         content.setTranslationY((v - 1) * screen().height() * .4f);
         ViewGroup g = waves[mode];
-        if (g != null) for (int i = 0; i < g.getChildCount(); i++)
+        if (g != null && !closing) for (int i = 0; i < g.getChildCount(); i++)
             g.getChildAt(i).setTranslationY((v - 1) * dp(pref("wave", 3)) * Math.min(i, 16));
     }
 
     private void animateTo(float to) {
         stop();
         if (root == null) return;
+        closing = to == 0;
+        content.setLayerType(closing ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE, null);
         if (to == 0) lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         else lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         wm.updateViewLayout(root, lp);
         ValueAnimator a = ValueAnimator.ofFloat(p, to);
         int ms = pref("dur", 380);
-        a.setDuration(to == 1 ? ms : ms * 2 / 3);
-        a.setInterpolator(to == 1 ? new OvershootInterpolator(pref("bounce", 18) / 30f) : new PathInterpolator(.4f, 0, .7f, .6f));
+        a.setDuration(to == 1 ? ms : Math.max(240, ms * 3 / 4));
+        a.setInterpolator(to == 1 ? new OvershootInterpolator(pref("bounce", 18) / 30f) : new PathInterpolator(.25f, .6f, .3f, 1f));
         a.addUpdateListener(x -> { if (root != null) setP((float) x.getAnimatedValue()); });
         a.addListener(new AnimatorListenerAdapter() {
             boolean cancelled;
@@ -431,6 +501,8 @@ public class BarService extends AccessibilityService {
 
     private void refresh() {
         if (root == null) return;
+        if (held) { later(this::refresh, 250); return; }
+        armed = false;
         int[] y = new int[3];
         for (int i = 0; i < 3; i++) if (scrolls[i] != null) y[i] = scrolls[i].getScrollY();
         root.removeView(content);
@@ -451,19 +523,22 @@ public class BarService extends AccessibilityService {
     private View build() {
         watch(null);
         mTitle = null;
+        noteBind = null;
+        npCard = false;
         if (mode == 3) return playerView();
         FrameLayout f = new FrameLayout(this) {
             @Override public boolean onInterceptTouchEvent(MotionEvent e) {
                 if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     downX = e.getRawX();
                     downY = e.getRawY();
-                    fired = paging = false;
+                    fired = paging = armed = false;
                     return false;
                 }
                 if (e.getActionMasked() != MotionEvent.ACTION_MOVE) return false;
                 float dx = Math.abs(e.getRawX() - downX), dy = e.getRawY() - downY;
                 // vuốt lên từ vùng đáy luôn đóng, kể cả khi trang đang cuộn được
-                if (downY > screen().height() - dp(80) && -dy > dp(10) && -dy > dx) return true;
+                boolean scrollable = scrolls[mode] != null && scrolls[mode].canScrollVertically(1);
+                if ((!scrollable || downY > screen().height() - dp(80)) && -dy > dp(12) && -dy > dx) return true;
                 return mode > 0 && dx > dp(10) && dx > Math.abs(dy);
             }
             @Override public boolean hasOverlappingRendering() { return false; }
@@ -667,17 +742,63 @@ public class BarService extends AccessibilityService {
         }
         stockOpen = false;
         if (pref("block", 0) == 1 && Shell.ready()) Shell.block(true);
-        if (!locked()) showBar();
+        if (allowed()) showBar();
     }
 
+    private final Map<Integer, long[]> waiting = new java.util.HashMap<>(); // nút -> {trạng thái mong muốn, hạn chờ}
+    private boolean polling;
+
     private View t(String name, int res, boolean on, boolean toggle, boolean full, Runnable action) {
-        return tile(name, getDrawable(res), on, toggle, full, action);
+        long[] w = waiting.get(res);
+        if (w != null && (on == (w[0] == 1) || SystemClock.uptimeMillis() > w[1])) {
+            waiting.remove(res);
+            if (on != (w[0] == 1)) toast(name + ": chưa xác nhận được trạng thái");
+            w = null;
+        }
+        View v = tile(name, getDrawable(res), w != null ? w[0] == 1 : on, false, full, () -> {
+            if (waiting.containsKey(res)) return;
+            if (toggle) expect(res, !on);
+            action.run();
+            if (toggle) refresh();
+        });
+        if (w != null) {
+            android.view.animation.AlphaAnimation blink = new android.view.animation.AlphaAnimation(1f, .35f);
+            blink.setDuration(420);
+            blink.setRepeatCount(-1);
+            blink.setRepeatMode(android.view.animation.Animation.REVERSE);
+            ((ViewGroup) v).getChildAt(0).startAnimation(blink);
+        }
+        return v;
+    }
+
+    private void expect(int res, boolean want) {
+        waiting.put(res, new long[]{want ? 1 : 0, SystemClock.uptimeMillis() + 6000});
+        if (!polling) { polling = true; later(this::poll, 350); }
+    }
+
+    private void poll() {
+        polling = root != null && !waiting.isEmpty();
+        if (!polling) { waiting.clear(); return; }
+        refresh();
+        later(this::poll, 600);
     }
 
     View custom(String id, boolean full) {
         View v;
         // một nút lỗi thì chỉ bỏ nút đó, không làm cả bảng không mở được (lỗi của v3)
         try { v = make(id, full); } catch (Exception e) { android.util.Log.e("CSUI", id, e); return null; }
+        if (v != null && !id.equals("ringer") && pref("md_" + id, id.equals("hotspot") ? 1 : 0) == 1)
+            v.setOnClickListener(x -> { // giữ hiệu ứng nhấn, chỉ đổi hành động: gửi tín hiệu cho MacroDroid
+                haptic(HapticFeedbackConstants.CONFIRM);
+                if (id.equals("hotspot")) {
+                    if (waiting.containsKey(R.drawable.ic_hotspot)) return;
+                    expect(R.drawable.ic_hotspot, !hot);
+                    later(this::refresh, 50);
+                }
+                sendBroadcast(new Intent("vn.custom.sysui." + id.toUpperCase(java.util.Locale.ROOT)).setPackage("com.arlosoft.macrodroid"));
+                later(this::refresh, 1000);
+                later(this::refresh, 3000);
+            });
         if (v != null) v.setOnLongClickListener(x -> { togglePin(id); return true; });
         return v;
     }
@@ -698,6 +819,7 @@ public class BarService extends AccessibilityService {
         boolean wifi = getSystemService(WifiManager.class).isWifiEnabled();
         View net = new View(this);
         net.setBackground(glass(30));
+        net.setClickable(true); // chạm khe giữa các nút không đóng bảng
         place(g, net, 0, 0, 2, 2, 0);
         place(g, t("Máy bay", R.drawable.ic_plane, air, true, false, () -> flip("cmd connectivity airplane-mode enable",
                 "cmd connectivity airplane-mode disable", air, Settings.ACTION_AIRPLANE_MODE_SETTINGS)), 0, 0, 1, 1, dp(3));
@@ -773,7 +895,9 @@ public class BarService extends AccessibilityService {
             case "rotate": {
                 boolean on = sys(Settings.System.ACCELEROMETER_ROTATION, 0) == 1;
                 return t(name, R.drawable.ic_rotate, on, true, full, () -> {
-                    if (canWrite()) Settings.System.putInt(getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, on ? 0 : 1);
+                    if (!Settings.System.canWrite(this) && Shell.ready()) Shell.run("settings put system accelerometer_rotation " + (on ? 0 : 1));
+                    else if (canWrite()) Settings.System.putInt(getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, on ? 0 : 1);
+                    later(this::refresh, 700);
                 });
             }
             case "dnd": {
@@ -793,8 +917,10 @@ public class BarService extends AccessibilityService {
             }
             case "saver": {
                 boolean on = getSystemService(PowerManager.class).isPowerSaveMode();
-                return t(name, R.drawable.ic_saver, on, true, full, () -> flip("cmd power set-mode 1", "cmd power set-mode 0",
-                        on, Settings.ACTION_BATTERY_SAVER_SETTINGS));
+                return t(name, R.drawable.ic_saver, on, true, full, () -> {
+                    if (!on && charging) { toast("Đang sạc nên máy không cho bật tiết kiệm pin"); later(this::refresh, 300); }
+                    else flip("cmd power set-mode 1", "cmd power set-mode 0", on, Settings.ACTION_BATTERY_SAVER_SETTINGS);
+                });
             }
             case "dark": {
                 boolean on = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
@@ -816,12 +942,16 @@ public class BarService extends AccessibilityService {
             }
             case "ringer": {
                 int m = getSystemService(AudioManager.class).getRingerMode();
-                return t(m == 2 ? "Chuông" : m == 1 ? "Rung" : "Im lặng", R.drawable.ic_ringer, m != 2, false, full, () -> flip(
-                        "cmd audio set-ringer-mode " + (m == 2 ? "VIBRATE" : m == 1 ? "SILENT" : "NORMAL"), "", false, Settings.ACTION_SOUND_SETTINGS));
+                return t(m == 2 ? "Chuông" : m == 1 ? "Rung" : "Im lặng", R.drawable.ic_ringer, m != 2, false, full, () -> ringer(m == 2 ? 1 : m == 1 ? 0 : 2));
             }
             case "night": return secure(name, R.drawable.ic_night, "night_display_activated", Settings.ACTION_NIGHT_DISPLAY_SETTINGS, full);
             case "invert": return secure(name, R.drawable.ic_invert, "accessibility_display_inversion_enabled", Settings.ACTION_ACCESSIBILITY_SETTINGS, full);
-            case "gray": return secure(name, R.drawable.ic_gray, "accessibility_display_daltonizer_enabled", Settings.ACTION_ACCESSIBILITY_SETTINGS, full);
+            case "gray": {
+                String k = "accessibility_display_daltonizer";
+                boolean on = Settings.Secure.getInt(getContentResolver(), k + "_enabled", 0) == 1;
+                return t(name, R.drawable.ic_gray, on, true, full, () -> flip("settings put secure " + k + " 0; settings put secure " + k + "_enabled 1",
+                        "settings put secure " + k + "_enabled 0", on, Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            }
             case "dim": {
                 boolean on = Shell.ready() ? "1".equals(shellState.get(DIM)) : dimView != null;
                 return t(name, R.drawable.ic_dim, on, true, full, () -> {
@@ -842,9 +972,139 @@ public class BarService extends AccessibilityService {
                 return t(name, R.drawable.ic_datasaver, on, true, full, () -> flip("cmd netpolicy set restrict-background true",
                         "cmd netpolicy set restrict-background false", on, Settings.ACTION_DATA_USAGE_SETTINGS));
             }
-            case "hotspot": return t(name, R.drawable.ic_hotspot, false, false, full, () -> open(Settings.ACTION_WIRELESS_SETTINGS));
+            case "hotspot": return t(name, R.drawable.ic_hotspot, hot, true, full, this::hotspot);
             default: return null;
         }
+    }
+
+    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+    private void ringer(int next) {
+        if (!Shell.ready()) { open(Settings.ACTION_SOUND_SETTINGS); return; }
+        toast(next == 2 ? "Chuông" : next == 1 ? "Rung" : "Im lặng"); // báo ngay, lệnh chạy sau
+        new Thread(() -> {
+            String out = Shell.read("CLASSPATH='" + getPackageCodePath() + "' app_process /system/bin vn.custom.sysui.Ringer " + next + " 2>&1").trim();
+            later(() -> {
+                if (!out.endsWith("OK")) toast("Lỗi đổi chuông: " + out);
+                refresh();
+            }, 200);
+        }).start();
+    }
+
+    private static String quote(String s) { return "'" + s.replace("'", "'\\''") + "'"; }
+
+    private void hotspot() {
+        if (!Shell.ready()) { open(Settings.ACTION_WIRELESS_SETTINGS); return; }
+        boolean was = hot;
+        SharedPreferences ui = getSharedPreferences("ui", 0);
+        String name = ui.getString("apName", Build.MODEL), pass = ui.getString("apPass", "");
+        if (pass.length() < 8) {
+            pass = String.valueOf(10000000 + new java.security.SecureRandom().nextInt(90000000));
+            ui.edit().putString("apPass", pass).apply();
+        }
+        Shell.run(was ? "cmd wifi stop-softap" : "cmd wifi start-softap " + quote(name) + " wpa2 " + quote(pass));
+        if (!was) toast("Hotspot: " + name + " · mật khẩu: " + pass);
+        later(() -> { if (hot == was) toast("Máy không nhận lệnh hotspot"); refresh(); }, 4000);
+    }
+
+    private void openPlayer() {
+        MediaController m = player;
+        if (m == null) return;
+        if (m.getSessionActivity() != null) send(m.getSessionActivity());
+        else {
+            Intent i = getPackageManager().getLaunchIntentForPackage(m.getPackageName());
+            if (i != null) open(i);
+        }
+    }
+
+    private long position(PlaybackState st, long len) {
+        if (st == null) return 0;
+        long at = st.getPosition();
+        if (st.getState() == PlaybackState.STATE_PLAYING)
+            at += (long) ((SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime()) * st.getPlaybackSpeed());
+        return Math.max(0, Math.min(at, len));
+    }
+
+    // Thẻ nhạc ghim trên danh sách thông báo
+    private View nowPlaying() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(glass(28));
+        card.setPadding(dp(14), dp(14), dp(14), dp(6));
+        LinearLayout top = new LinearLayout(this), names = new LinearLayout(this), line = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        names.setOrientation(LinearLayout.VERTICAL);
+        ImageView cover = art(16);
+        TextView title = marquee("", 16, true), artist = marquee("", 13, false);
+        title.setGravity(Gravity.START);
+        artist.setGravity(Gravity.START);
+        artist.setAlpha(.7f);
+        names.addView(title, new LinearLayout.LayoutParams(-1, -2));
+        names.addView(artist, new LinearLayout.LayoutParams(-1, -2));
+        top.addView(cover, new LinearLayout.LayoutParams(dp(68), dp(68)));
+        LinearLayout.LayoutParams nl = new LinearLayout.LayoutParams(0, -2, 1);
+        nl.leftMargin = dp(14);
+        top.addView(names, nl);
+        press(top, this::openPlayer);
+        card.addView(top, new LinearLayout.LayoutParams(-1, -2));
+        TextView from = text("0:00", 11, false), end = text("0:00", 11, false);
+        SeekBar seek = new SeekBar(this);
+        android.content.res.ColorStateList white = android.content.res.ColorStateList.valueOf(Color.WHITE);
+        seek.setProgressTintList(white);
+        seek.setThumbTintList(white);
+        seek.setProgressBackgroundTintList(white);
+        line.addView(from);
+        line.addView(seek, new LinearLayout.LayoutParams(0, dp(36), 1));
+        line.addView(end);
+        card.addView(line, new LinearLayout.LayoutParams(-1, -2));
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar b, int v, boolean user) { if (user) from.setText(mmss(v)); }
+            public void onStartTrackingTouch(SeekBar b) { b.setActivated(true); }
+            public void onStopTrackingTouch(SeekBar b) {
+                b.setActivated(false);
+                if (player != null) player.getTransportControls().seekTo(b.getProgress());
+                bounce(card);
+            }
+        });
+        card.addView(controlsRow(), new LinearLayout.LayoutParams(-1, dp(46)));
+        ImageView play = mPlay;
+        Runnable tick = () -> {
+            if (player == null || seek.isActivated()) return;
+            int at = (int) position(player.getPlaybackState(), seek.getMax());
+            seek.setProgress(at);
+            from.setText(mmss(at));
+        };
+        noteBind = () -> {
+            String a = meta(player, MediaMetadata.METADATA_KEY_TITLE, "Không phát"), b = meta(player, MediaMetadata.METADATA_KEY_ARTIST, "");
+            if (!TextUtils.equals(a, title.getText())) title.setText(a);
+            if (!TextUtils.equals(b, artist.getText())) artist.setText(b);
+            MediaMetadata md = player == null ? null : player.getMetadata();
+            Bitmap pic = null;
+            long len = 0;
+            if (md != null) {
+                pic = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                if (pic == null) pic = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                len = Math.max(0, md.getLong(MediaMetadata.METADATA_KEY_DURATION));
+            }
+            cover.setImageBitmap(pic);
+            seek.setMax((int) len);
+            end.setText(mmss(len));
+            play.setImageResource(playing() ? R.drawable.ic_pause : R.drawable.ic_play);
+            tick.run();
+        };
+        noteBind.run();
+        card.post(new Runnable() {
+            public void run() {
+                if (!card.isAttachedToWindow()) return;
+                tick.run();
+                card.postDelayed(this, 500);
+            }
+        });
+        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(-1, -2);
+        l.topMargin = l.bottomMargin = dp(8);
+        card.setLayoutParams(l);
+        return card;
     }
 
     private View secure(String name, int res, String key, String fallback, boolean full) {
@@ -893,6 +1153,7 @@ public class BarService extends AccessibilityService {
     }
 
     private void bindMedia() {
+        if (noteBind != null) noteBind.run();
         if (mTitle == null) return;
         String title = meta(player, MediaMetadata.METADATA_KEY_TITLE, "Không phát");
         String artist = meta(player, MediaMetadata.METADATA_KEY_ARTIST, "");
@@ -907,6 +1168,12 @@ public class BarService extends AccessibilityService {
         mPlay.setImageResource(playing() ? R.drawable.ic_pause : R.drawable.ic_play);
     }
 
+    private void bounce(View v) {
+        v.animate().cancel();
+        v.animate().scaleX(1.045f).scaleY(1.045f).setDuration(110).setInterpolator(new android.view.animation.DecelerateInterpolator())
+                .withEndAction(() -> v.animate().scaleX(1).scaleY(1).setDuration(380).setInterpolator(new OvershootInterpolator(3f)).start()).start();
+    }
+
     private View controlsRow() {
         LinearLayout row = new LinearLayout(this);
         int[] res = {R.drawable.ic_prev, R.drawable.ic_play, R.drawable.ic_next};
@@ -919,6 +1186,8 @@ public class BarService extends AccessibilityService {
             if (k == 1) mPlay = b;
             press(b, () -> {
                 if (player == null) return;
+                View box = (View) row.getParent();
+                if (box != null) bounce(box.getBackground() != null ? box : row);
                 MediaController.TransportControls c = player.getTransportControls();
                 if (key == 0) c.skipToPrevious();
                 else if (key == 2) c.skipToNext();
@@ -987,15 +1256,7 @@ public class BarService extends AccessibilityService {
         TextView app = text("Mở app phát nhạc", 15, true);
         app.setPadding(dp(22), dp(10), dp(22), dp(10));
         app.setBackground(glass(30));
-        press(app, () -> {
-            MediaController m = player;
-            if (m == null) return;
-            if (m.getSessionActivity() != null) send(m.getSessionActivity());
-            else {
-                Intent i = getPackageManager().getLaunchIntentForPackage(m.getPackageName());
-                if (i != null) open(i);
-            }
-        });
+        press(app, this::openPlayer);
         col.addView(app, new LinearLayout.LayoutParams(-2, -2));
         bindMedia();
         col.post(new Runnable() {
@@ -1038,7 +1299,12 @@ public class BarService extends AccessibilityService {
         date.setGravity(Gravity.CENTER);
         col.addView(date);
         col.addView(bigClock());
+        watch(current());
+        npCard = player != null && player.getMetadata() != null;
+        View music = npCard ? nowPlaying() : null;
+        if (music != null && !landscape()) col.addView(music);
         List<StatusBarNotification> all = notes();
+        if (npCard) all.removeIf(n -> n.getNotification().extras.containsKey(Notification.EXTRA_MEDIA_SESSION));
         TextView clear = text(Notes.me == null ? "Cấp quyền đọc thông báo" : all.isEmpty() ? "Không có thông báo" : "✕  Xóa tất cả", 14, true);
         clear.setGravity(Gravity.END);
         clear.setPadding(dp(8), dp(12), dp(8), dp(12));
@@ -1073,7 +1339,11 @@ public class BarService extends AccessibilityService {
         row.addView(col, new LinearLayout.LayoutParams(0, -1, .36f));
         LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(0, -1, .64f);
         l.leftMargin = dp(24);
-        row.addView(sc, l);
+        LinearLayout side = new LinearLayout(this);
+        side.setOrientation(LinearLayout.VERTICAL);
+        if (music != null) side.addView(music);
+        side.addView(sc);
+        row.addView(side, l);
         waves[0] = row;
         return row;
     }
@@ -1104,21 +1374,22 @@ public class BarService extends AccessibilityService {
         all.sort((x, y) -> Long.compare(y.getPostTime(), x.getPostTime()));
         Map<String, List<StatusBarNotification>> groups = new LinkedHashMap<>();
         for (StatusBarNotification n : all) {
+            if (npCard && n.getNotification().extras.containsKey(Notification.EXTRA_MEDIA_SESSION)) continue;
             if (quiet(n)) low.add(n);
             else groups.computeIfAbsent(n.getPackageName(), k -> new ArrayList<>()).add(n);
         }
+        if (!low.isEmpty()) groups.put("quiet", low);
         for (Map.Entry<String, List<StatusBarNotification>> g : groups.entrySet()) {
             List<StatusBarNotification> items = g.getValue();
             String key = g.getKey();
+            if (key.equals("quiet")) list.addView(text("Im lặng", 13, false));
             if (items.size() == 1) list.addView(noteCard(items.get(0), list, null));
             else if (!expanded.contains(key)) {
-                View top = noteCard(items.get(0), list, () -> expand(list, key));
-                ((LinearLayout.LayoutParams) top.getLayoutParams()).bottomMargin = 0;
-                list.addView(top);
+                list.addView(stackCard(items, list, key));
                 for (int i = 1; i <= 2; i++) {
                     View edge = new View(this);
                     edge.setBackground(glass(8));
-                    LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(-1, dp(7));
+                    LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(-1, dp(10));
                     l.leftMargin = l.rightMargin = dp(14 * i);
                     l.bottomMargin = i == 2 ? dp(12) : 0;
                     list.addView(edge, l);
@@ -1128,9 +1399,32 @@ public class BarService extends AccessibilityService {
                 for (StatusBarNotification n : items) list.addView(noteCard(n, list, null));
             }
         }
-        if (low.isEmpty()) return;
-        list.addView(header((expanded.contains("quiet") ? "▾" : "▸") + "  Im lặng và nhạc (" + low.size() + ")", list, "quiet"));
-        if (expanded.contains("quiet")) for (StatusBarNotification n : low) list.addView(noteCard(n, list, null));
+    }
+
+    private final Map<String, Integer> stackAt = new java.util.HashMap<>();
+
+    // Thẻ trên cùng của một chồng: vuốt lên xem thông báo cũ hơn, vuốt xuống quay lại
+    private View stackCard(List<StatusBarNotification> items, LinearLayout list, String key) {
+        int i = Math.floorMod(stackAt.getOrDefault(key, 0), items.size());
+        View card = noteCard(items.get(i), list, () -> expand(list, key));
+        ((LinearLayout.LayoutParams) card.getLayoutParams()).bottomMargin = 0;
+        TextView head = (TextView) ((LinearLayout) card).getChildAt(0);
+        head.setText(head.getText() + "  ·  " + (i + 1) + "/" + items.size() + "  ↕");
+        card.setTag((java.util.function.IntConsumer) dir -> {
+            haptic(HapticFeedbackConstants.CLOCK_TICK);
+            card.animate().translationY(-dir * dp(46)).alpha(0).setDuration(120).withEndAction(() -> {
+                int pos = list.indexOfChild(card);
+                if (pos < 0) return;
+                stackAt.put(key, i + dir);
+                View next = stackCard(items, list, key);
+                list.removeViewAt(pos);
+                list.addView(next, pos);
+                next.setTranslationY(dir * dp(46));
+                next.setAlpha(0);
+                next.animate().translationY(0).alpha(1).setDuration(300).setInterpolator(new OvershootInterpolator(1.4f)).start();
+            }).start();
+        });
+        return card;
     }
 
     private TextView header(String label, LinearLayout list, String key) {
@@ -1156,7 +1450,14 @@ public class BarService extends AccessibilityService {
         catch (Exception ignored) {}
         Bundle x = n.getNotification().extras;
         TextView head = text(app, 12, false);
-        head.setAlpha(.7f);
+        head.setTextColor(0xB3FFFFFF);
+        try {
+            Drawable logo = getPackageManager().getApplicationIcon(n.getPackageName());
+            logo.setBounds(0, 0, dp(22), dp(22));
+            head.setCompoundDrawablesRelative(logo, null, null, null);
+            head.setCompoundDrawablePadding(dp(8));
+            head.setGravity(Gravity.CENTER_VERTICAL);
+        } catch (Exception ignored) {}
         card.addView(head);
         card.addView(text(String.valueOf(x.getCharSequence(Notification.EXTRA_TITLE, "")), 15, true));
         TextView body = text(String.valueOf(x.getCharSequence(Notification.EXTRA_TEXT, "")), 14, false);
@@ -1176,26 +1477,66 @@ public class BarService extends AccessibilityService {
         LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(-1, -2);
         l.bottomMargin = dp(10);
         card.setLayoutParams(l);
-        final float[] s = new float[2];
+        final float[] s = new float[5]; // x, y lúc chạm, x và thời điểm gần nhất, vận tốc
         card.setOnTouchListener((v, e) -> {
             float dx = e.getRawX() - s[0], dy = e.getRawY() - s[1];
             int a = e.getActionMasked();
-            if (a == MotionEvent.ACTION_DOWN) { s[0] = e.getRawX(); s[1] = e.getRawY(); }
-            else if (a == MotionEvent.ACTION_MOVE && Math.abs(dx) > dp(10) && Math.abs(dx) > Math.abs(dy)) {
+            if (a == MotionEvent.ACTION_DOWN) {
+                s[0] = e.getRawX(); s[1] = e.getRawY();
+                s[2] = s[0]; s[3] = e.getEventTime(); s[4] = 0;
+                v.animate().cancel();
+                if (v.getTag() != null) v.getParent().requestDisallowInterceptTouchEvent(true); // không cuộn danh sách, không đóng bảng
+            }
+            else if (a == MotionEvent.ACTION_MOVE && v.getTag() != null && v.getTranslationX() == 0 && Math.abs(dy) > dp(8) && Math.abs(dy) > Math.abs(dx))
+                v.setTranslationY(dy * .35f);
+            else if (a == MotionEvent.ACTION_UP && v.getTag() != null && v.getTranslationX() == 0 && Math.abs(dy) > dp(32) && Math.abs(dy) > Math.abs(dx))
+                ((java.util.function.IntConsumer) v.getTag()).accept(dy < 0 ? 1 : -1);
+            else if (a == MotionEvent.ACTION_MOVE && (v.getTranslationX() != 0 || (Math.abs(dx) > dp(8) && Math.abs(dx) > Math.abs(dy)))) {
                 v.getParent().requestDisallowInterceptTouchEvent(true);
-                v.setTranslationX(dx);
-            } else if (a == MotionEvent.ACTION_UP && Math.abs(v.getTranslationX()) > v.getWidth() / 3f && n.isClearable()) {
+                float dt = e.getEventTime() - s[3];
+                if (dt > 0) s[4] = (e.getRawX() - s[2]) * 1000 / dt;
+                s[2] = e.getRawX(); s[3] = e.getEventTime();
+                float tx = Math.signum(dx) * Math.max(0, Math.abs(dx) - dp(8));
+                if (!n.isClearable()) tx *= .25f;
+                v.setTranslationX(tx);
+                v.setAlpha(1 - Math.min(.6f, Math.abs(tx) / v.getWidth()));
+            } else if (a == MotionEvent.ACTION_UP && n.isClearable() && (Math.abs(v.getTranslationX()) > v.getWidth() / 3f
+                    || (Math.abs(s[4]) > dp(500) && s[4] * v.getTranslationX() > 0))) {
                 haptic(HapticFeedbackConstants.CONFIRM);
-                v.animate().translationX(Math.signum(dx) * v.getWidth() * 1.2f).alpha(0).setDuration(180)
-                        .withEndAction(() -> { if (Notes.me != null) Notes.me.cancelNotification(n.getKey()); v.setVisibility(View.GONE); later(() -> fill(list), 200); }).start();
+                v.animate().translationX(Math.signum(v.getTranslationX()) * v.getWidth() * 1.2f).alpha(0).setDuration(170)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                        .withEndAction(() -> collapse(v, () -> {
+                            if (Notes.me != null) Notes.me.cancelNotification(n.getKey());
+                            later(() -> fill(list), 150);
+                        })).start();
             } else if (a == MotionEvent.ACTION_UP && Math.abs(dx) < dp(8) && Math.abs(dy) < dp(8)) {
                 if (tap != null) tap.run(); else send(n.getNotification().contentIntent);
             } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                v.animate().translationX(0).setInterpolator(new OvershootInterpolator(1.5f)).start();
+                v.animate().translationY(0);
+                v.animate().translationX(0).alpha(1).setDuration(300).setInterpolator(new OvershootInterpolator(1.2f)).start();
             }
             return true;
         });
         return card;
+    }
+
+    // Thu chiều cao về 0 để các thẻ dưới trượt lên, không bị giật
+    private void collapse(View v, Runnable done) {
+        LinearLayout.LayoutParams l = (LinearLayout.LayoutParams) v.getLayoutParams();
+        int h = v.getHeight(), m = l.bottomMargin;
+        ValueAnimator a = ValueAnimator.ofFloat(1, 0);
+        a.setDuration(220);
+        a.setInterpolator(new PathInterpolator(.2f, 0, 0, 1));
+        a.addUpdateListener(x -> {
+            float k = (float) x.getAnimatedValue();
+            l.height = Math.max(1, (int) (h * k));
+            l.bottomMargin = (int) (m * k);
+            v.requestLayout();
+        });
+        a.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator x) { v.setVisibility(View.GONE); done.run(); }
+        });
+        a.start();
     }
 
     private void send(PendingIntent pi) {
@@ -1301,10 +1642,12 @@ public class BarService extends AccessibilityService {
 
     @Override public void onConfigurationChanged(Configuration c) {
         // Xoay màn hình: dựng lại theo chiều mới, đang mở thì giữ nguyên trang
+        if (c.orientation == orient) { refresh(); update(); return; } // đổi sáng/tối: không đóng bảng
+        orient = c.orientation;
         boolean was = root != null && p > .5f;
         closePanel();
         hideBar();
-        if (locked()) return;
+        if (!allowed()) return;
         showBar();
         if (was) { openPanel(); if (root != null) setP(1); }
     }

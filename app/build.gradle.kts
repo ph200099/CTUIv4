@@ -8,7 +8,7 @@ android {
         minSdk = 34
         targetSdk = 34
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toInt() ?: 1
-        versionName = "v4"
+        versionName = "v8"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
